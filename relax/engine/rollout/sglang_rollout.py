@@ -31,6 +31,13 @@ from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.utils.async_utils import run
 from relax.utils.data.data import Dataset
+from relax.utils.data.image_capture import (
+    get_image_token_id,
+    image_inputs,
+    validate_image_features,
+    validate_image_input_ids,
+    validate_prompt_token_ids,
+)
 from relax.utils.data.processing_utils import (
     async_encode_audio_for_rollout_engine,
     async_encode_image_for_rollout_engine,
@@ -49,12 +56,6 @@ from relax.utils.http_utils import (
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
-from relax.utils.opd.opd_multimodal import (
-    get_image_token_id,
-    image_inputs,
-    validate_image_input_ids,
-    validate_prompt_token_ids,
-)
 from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.sampling_mask import RolloutSamplingMask
@@ -417,10 +418,11 @@ async def generate(
     _has_media = sample.multimodal_inputs is not None and any(
         sample.multimodal_inputs.get(k) for k in ("images", "videos", "audio")
     )
-    if replay_enabled and _has_media:
-        raise ValueError("sampling replay capture currently supports text-only rollout")
-    native_image_opd = opd_enabled and _has_media
-    if native_image_opd:
+    image_policy = _has_media and not evaluation and (replay_enabled or score_centering_enabled(args))
+    if image_policy and (not getattr(args, "multimodal_keys", None) or state.processor is None):
+        raise ValueError("Image sampling replay and Score Centering require image keys and a training processor")
+    verify_image_prefix = _has_media and (opd_enabled or image_policy)
+    if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
     if (
         opd_enabled
@@ -443,6 +445,8 @@ async def generate(
         )
     else:
         processor_prompt_ids = tokenizer_prompt_ids
+    if image_policy:
+        validate_image_features(sample.multimodal_inputs, sample.multimodal_train_inputs)
 
     if has_response:
         sampling_params["max_new_tokens"] -= len(sample.tokens) - len(processor_prompt_ids)
@@ -515,7 +519,7 @@ async def generate(
         if not sample.rollout_tokens:
             sample.rollout_tokens = tokenizer_prompt_ids
 
-    if native_image_opd:
+    if verify_image_prefix:
         validate_image_input_ids(
             payload["input_ids"],
             sample.tokens,
@@ -559,7 +563,7 @@ async def generate(
             vocab_size=resolve_score_centering_vocab_size(args),
             return_support_complete=True,
         )
-    if native_image_opd:
+    if verify_image_prefix:
         validate_prompt_token_ids(output, sample.tokens)
 
     _t_post_generate_start = monotonic()
@@ -600,13 +604,13 @@ async def generate(
             # Keep an independent copy to detect in-place token sanitization.
             sc_tokens_before_sanitization = list(new_response_tokens)
 
-        if native_image_opd:
+        if verify_image_prefix:
             media_token_ids = {
                 getattr(state.tokenizer, name, None) for name in ("image_token_id", "audio_token_id", "video_token_id")
             }
             media_token_ids.add(get_image_token_id(state.processor, state.tokenizer))
             if any(token in media_token_ids for token in new_response_tokens):
-                raise ValueError("Native image OPD cannot replace sampled media tokens; configure a stop token.")
+                raise ValueError("Image rollout cannot replace sampled media tokens; configure a stop token.")
 
         while hasattr(state.tokenizer, "image_token_id") and state.tokenizer.image_token_id in new_response_tokens:
             index = new_response_tokens.index(state.tokenizer.image_token_id)

@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from relax.utils.data.image_capture import validate_image_capture_args
 from relax.utils.sampling_mask import RolloutSamplingMask
 from relax.utils.types import Sample
 
@@ -30,8 +31,7 @@ def validate_sampling_replay_args(args: Namespace) -> None:
         or getattr(args, "loss_type", "policy_loss") != "policy_loss"
     ):
         raise ValueError("sampling replay requires Megatron policy_loss")
-    if getattr(args, "multimodal_keys", None):
-        raise ValueError("sampling replay capture currently supports text-only rollout")
+    validate_image_capture_args(args)
     if getattr(args, "use_opd", False):
         raise ValueError("sampling replay capture with OPD is not supported")
     generator = getattr(args, "custom_generate_function_path", None)

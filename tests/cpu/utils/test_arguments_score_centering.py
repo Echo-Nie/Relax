@@ -77,7 +77,8 @@ def test_sc_preserves_execution_modes_and_diagnostic_only_mismatch(arguments_mod
         ({"rewards_normalization": False}, "rewards normalization"),
         ({"calculate_per_token_loss": False}, "calculate-per-token-loss"),
         ({"kl_coef": 0.1}, "does not support nonzero --kl-coef"),
-        ({"multimodal_keys": {"image": "images"}}, "text-only"),
+        ({"multimodal_keys": {"video": "videos"}}, "images only"),
+        ({"multimodal_keys": {"image": "images"}, "custom_generate_function_path": "custom.gen"}, "standard SGLang"),
     ],
 )
 def test_sc_rejects_incompatible_effective_config(arguments_module, overrides, match):

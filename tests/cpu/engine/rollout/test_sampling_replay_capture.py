@@ -2,11 +2,13 @@
 
 import argparse
 import asyncio
+import base64
 import copy
 import math
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from relax.engine.rollout import sglang_rollout as rollout
@@ -175,6 +177,65 @@ def test_sampling_replay_missing_prefix_fails_before_request(generate_boundary):
     with pytest.raises(ValueError, match="missing its prefix support"):
         generate(Sample(prompt="p", tokens=[0, 3], response_length=1))
     assert not calls
+
+
+@pytest.mark.parametrize("method", ["sr", "sc"])
+@pytest.mark.parametrize("retokenized", [False, True])
+def test_image_policy_capture_preserves_expanded_prefix_and_response_rows(
+    generate_boundary, monkeypatch, method, retokenized
+):
+    from relax.utils.utils import convert_samples_to_train_data
+
+    calls, outputs, state = generate_boundary
+    state.tokenizer.encode = lambda *a, **kw: [0, 7, 2]
+    state.processor = SimpleNamespace(image_token_id=7)
+    pixels = np.ones((2, 3), dtype=np.float32)
+
+    async def process(*args):
+        return [0, 7, 7, 2], {"pixel_values": pixels}, 0.0
+
+    monkeypatch.setattr(rollout, "_run_image_processor", process)
+    sample = Sample(prompt="image", multimodal_inputs={"images": [object()]}, reward=1.0, index=0)
+    sample._pre_encoded_mm = {"image_data": ["encoded-image"]}
+    result = response(finish="stop", text="answer")
+    result["prompt_token_ids"] = [0, 7, 7, 5 if retokenized else 2]
+    routes = np.arange(10, dtype=np.int32).reshape(5, 2, 1)
+    result["meta_info"]["routed_experts"] = base64.b64encode(routes.tobytes()).decode()
+    outputs.append(result)
+    args = args_for_replay(
+        use_rollout_sampling_replay=method == "sr",
+        advantage_estimator="score_centering" if method == "sc" else "grpo",
+        rollout_top_logprobs_num=4,
+        score_centering_vocab_size=8,
+        multimodal_keys={"image": "image"},
+        use_rollout_routing_replay=True,
+        num_layers=2,
+        moe_router_topk=1,
+        custom_reward_post_process_path=None,
+        reward_key=None,
+        rewards_normalization=False,
+        debug_train_only=False,
+    )
+    if retokenized:
+        with pytest.raises(ValueError, match="expanded input IDs differ"):
+            generate(sample, args)
+        assert sample.response_length == 0 and sample.rollout_log_probs is None
+        return
+    generate(sample, args)
+    assert calls[0]["input_ids"] == [0, 7, 2] and calls[0]["image_data"] == ["encoded-image"]
+    assert calls[0]["return_prompt_token_ids"] and calls[0]["return_routed_experts"]
+    assert calls[0]["sampling_logprobs_mode"] == "support" and "top_logprobs_num" not in calls[0]
+    assert sample.tokens == [0, 7, 7, 2, 3, 1] and sample.rollout_tokens == [0, 7, 2, 3, 1]
+    np.testing.assert_array_equal(sample.rollout_routed_experts, routes)
+    assert sample.rollout_log_probs == pytest.approx([math.log(0.6), 0])
+    data = convert_samples_to_train_data(args, [sample])
+    assert data["multimodal_train_inputs"][0]["pixel_values"] is pixels
+    if method == "sr":
+        assert data["rollout_sampling_mask_offsets"][0].tolist() == [0, 2, 3]
+        assert data["rollout_sampling_mask_ids"][0].tolist() == [3, 2, 1]
+    else:
+        assert data["rollout_topk_token_ids"][0].tolist() == [3, 2, -1, -1, 1, -1, -1, -1]
+        assert data["rollout_topk_support_complete"][0].tolist() == [True, True]
 
 
 @pytest.mark.parametrize("failure", ["missing", "rows", "count", "output_ids", "duplicate", "absent", "mass", "empty"])
