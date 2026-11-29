@@ -35,7 +35,10 @@ train=(python -m relax.entrypoints.train
     --optimizer adam --lr "${LR:-1e-6}" --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98
     --optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer
     --moe-router-load-balancing-type none --moe-aux-loss-coeff 0
-    --rollout-num-gpus-per-engine 2 --sglang-mem-fraction-static 0.8 --sglang-fp8-gemm-backend triton
+    # Share the checkpoint's FP32 block-scale layout across online weight updates and FP8 inference.
+    --train-env-vars '{"SGLANG_ENABLE_JIT_DEEPGEMM":"0"}'
+    --rollout-num-gpus-per-engine 2 --sglang-mem-fraction-static 0.8
+    --sglang-fp8-gemm-backend triton --sglang-moe-runner-backend triton
     --attention-dropout 0 --hidden-dropout 0 --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --attention-backend flash
     --use-clearml --use-metrics-service --use-tensorboard --tensorboard-dir "$RUN_DIR/tensorboard"
     --tb-project-name "${PROJECT_NAME:-Relax/OpenR1MM-Qwen35-MoE}" --tb-experiment-name "$name"
