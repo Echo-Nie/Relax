@@ -36,7 +36,8 @@ train=(python -m relax.entrypoints.train
     --optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer
     --moe-router-load-balancing-type none --moe-aux-loss-coeff 0
     # Share the checkpoint's FP32 block-scale layout across online weight updates and FP8 inference.
-    --train-env-vars '{"SGLANG_ENABLE_JIT_DEEPGEMM":"0"}'
+    # Compile inside the actor; forked Inductor workers can inherit a locked ProcessPoolExecutor.
+    --train-env-vars '{"SGLANG_ENABLE_JIT_DEEPGEMM":"0","TORCHINDUCTOR_COMPILE_THREADS":"1"}'
     --rollout-num-gpus-per-engine 2 --sglang-mem-fraction-static 0.8
     --sglang-fp8-gemm-backend triton --sglang-moe-runner-backend triton
     --attention-dropout 0 --hidden-dropout 0 --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --attention-backend flash
