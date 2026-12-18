@@ -64,7 +64,19 @@ def test_combined_schedule_is_rejected_at_train_entry_before_mutation(monkeypatc
         module.train_one_step(args, 0, 0, [], [Untouched()], Untouched(), Untouched(), 1, 1)
 
 
-def test_fp32_response_head_obeys_native_model_forward_signature(monkeypatch):
+@pytest.mark.parametrize(
+    ("prefix", "hidden", "attention", "lora", "training"),
+    [
+        ("", 0.0, 0.0, 0.0, True),
+        ("", 0.1, 0.0, 0.0, False),
+        ("", 0.0, 0.1, 0.0, False),
+        ("", 0.0, 0.0, 0.1, False),
+        ("ref_", 0.0, 0.0, 0.0, False),
+    ],
+)
+def test_fp32_response_head_obeys_native_model_forward_signature(
+    monkeypatch, prefix, hidden, attention, lora, training
+):
     from types import SimpleNamespace
 
     import torch
@@ -73,6 +85,7 @@ def test_fp32_response_head_obeys_native_model_forward_signature(monkeypatch):
 
     monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
     args = _args(
+        lora_dropout=lora,
         bf16=False,
         fp16=False,
         allgather_cp=False,
@@ -128,15 +141,18 @@ def test_fp32_response_head_obeys_native_model_forward_signature(monkeypatch):
     iterator = Iterator()
     monkeypatch.setattr(module, "get_log_probs_and_entropy", score)
     monkeypatch.setattr(module, "get_batch", lambda *a, **kw: batch)
-    monkeypatch.setattr(module, "get_model_config", lambda m: SimpleNamespace(timers=None))
+    config = SimpleNamespace(timers=None, hidden_dropout=hidden, attention_dropout=attention)
+    monkeypatch.setattr(module, "get_model_config", lambda m: config)
     monkeypatch.setattr(module.mpu, "is_pipeline_last_stage", lambda: True)
 
     def cpu_schedule(**kwargs):
+        assert model.training is training
+        assert not torch.is_grad_enabled()
         output, callback = kwargs["forward_step_func"](iterator, model)
         _, result = callback(output)
         return [result]
 
     monkeypatch.setattr(module, "get_forward_backward_func", lambda: cpu_schedule)
-    result = module.forward_only(score, args, [model], [iterator], [1], per_sample_output=False)
-    assert result["head_sum"][0].item() == 24
+    result = module.forward_only(score, args, [model], [iterator], [1], store_prefix=prefix, per_sample_output=False)
+    assert result[f"{prefix}head_sum"][0].item() == 24
     assert model.training

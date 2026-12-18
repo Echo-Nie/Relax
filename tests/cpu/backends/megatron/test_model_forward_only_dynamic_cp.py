@@ -79,6 +79,7 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(monkeypatch, m
     monkeypatch.setattr(model_module.mpu, "is_pipeline_last_stage", lambda: True)
 
     def fake_forward_backward_func(**kwargs):
+        assert not fake_model.training  # Aggregate evaluation is outside old-policy scoring.
         output, callback = kwargs["forward_step_func"](iterator, fake_model)
         _, result = callback(output)
         events.append("forward")

@@ -1096,8 +1096,8 @@ def forward_only(
 ) -> dict[str, list[torch.Tensor]]:
     """Run forward passes only and collect non-loss outputs (e.g., logprobs).
 
-    The model is put into evaluation mode, a forward-only pipeline pass is
-    executed, and relevant outputs are aggregated and returned.
+    Dropout-free old-policy scoring keeps training kernels under no_grad.
+    Other passes use evaluation mode. All passes restore training mode.
 
     Args:
         f (Callable[..., dict[str, list[torch.Tensor]]]): Post-forward callback used to
@@ -1283,9 +1283,13 @@ def forward_only(
 
         return output_tensor, f_partial
 
-    # Turn on evaluation mode which disables dropout.
-    for model_module in model:
-        model_module.eval()
+    # TE can choose different attention kernels in eval mode. Sampling replay
+    # and top-k scoring wrap the logprob callback in a partial.
+    callback = f.func if isinstance(f, partial) else f
+    old_policy = not store_prefix and callback is get_log_probs_and_entropy
+    if not old_policy or config.hidden_dropout or config.attention_dropout or getattr(args, "lora_dropout", 0):
+        for model_module in model:
+            model_module.eval()
 
     if args.custom_megatron_before_log_prob_hook_path:
         from relax.utils.misc import load_function
