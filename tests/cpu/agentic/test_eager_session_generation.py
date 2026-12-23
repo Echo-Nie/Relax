@@ -6,6 +6,7 @@ Only external process, generation HTTP and Ray transport are substituted.
 
 import asyncio
 import errno
+import json
 from argparse import Namespace
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from relax.agentic.observability import ShardTrajectoryRecorder
+from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
 from relax.agentic.pipeline import GroupInput
 from relax.agentic.pipeline import runtime as runtime_module
 from relax.agentic.pipeline.prepare import PrepareDomain
@@ -22,6 +23,7 @@ from relax.agentic.runner import AgentExecutionError, SessionOutput, ipc
 from relax.agentic.session import service as service_module
 from relax.agentic.session.service import AgenticSessionShard, SessionPhase
 from relax.agentic.startup_metrics import FirstRequestMetrics
+from relax.utils.logging_utils import configure_logger
 from relax.utils.types import Sample
 
 
@@ -161,10 +163,10 @@ async def harness(*, mode="train", **overrides):
     async def prepare(group_id="g"):
         return await runtime.prepare_group(GroupInput(group_id, [Sample(prompt="p", index=i) for i in range(2)]))
 
-    async def chat(session):
+    async def chat(session, messages=None):
         return await shard.chat(
             session_id=session.session_id,
-            messages=[{"role": "user", "content": "p"}],
+            messages=messages or [{"role": "user", "content": "p"}],
             tools=[],
             chat_template_kwargs={},
             max_completion_tokens=None,
@@ -398,6 +400,134 @@ async def test_export_and_group_capacity_do_not_wait_for_cleanup(cleanup_failure
         assert not h.held_permits
 
 
+@pytest.fixture
+def diagnostics_log(caplog):
+    configure_logger()
+    caplog.set_level("INFO", logger=runtime_module.__name__)
+    return caplog
+
+
+async def exit_after_request(h, stream, session, *, poll_progress=True):
+    if not poll_progress:
+        await h.runtime._stop_shard_observers()
+    process = h.processes[session.session_id]
+    process.error = AgentExecutionError("agent exited", reason_code="agent_exit_nonzero")
+    process.exit.set()
+    if not poll_progress:
+        await eventually(lambda: session.result_cell.available)
+        await runtime_module._take_session_results(stream, stream.session_results[:1])
+    assert await asyncio.wait_for(h.runtime.collect_group(stream), 3) is None
+    assert process.output.reward == 1.0
+
+
+@pytest.mark.parametrize(
+    ("stage", "text", "finish"),
+    [("generation", "", "stop"), ("decode", "\x00", "stop"), ("parser", "<think>" * 37 + "</think>", "length")],
+)
+async def test_empty_assistant_response_diagnostics(diagnostics_log, stage, text, finish):
+    async with harness(
+        agentic_reasoning_parser="qwen3",
+        agentic_tool_call_parser="qwen3_coder",
+        rollout_max_response_len=512,
+        rollout_max_context_len=1024,
+    ) as h:
+        stream = await h.prepare("测试组")
+        session = h.shard._groups[stream.group_id].sessions[0]
+        session.observation = SessionObservation()
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        backend = h.shard._generation_backend
+        first = await h.chat(session)
+        history = [{"role": "user", "content": "p"}, first["message"], {"role": "user", "content": "next"}]
+        tokens = list(text.encode())
+        if stage == "decode":
+            backend.tokenizer.decode = lambda ids, **kwargs: ""
+        backend.generate = AsyncMock(
+            return_value=BackendGenerateResult(tokens, [-0.5] * len(tokens), finish, {}, 0.01)
+        )
+        response = await h.chat(session, history)
+        assert response["_http_status"] == 500 and response["error"]["code"] == "internal_error"
+        await exit_after_request(h, stream, session)
+        code, category, reason = session.observation.failure
+        assert (code, category) == ("empty_assistant_response", "execution")
+        _, call = session.observation.calls.values()
+        assert call["reason_code"] == code and call["reason"] == reason
+        assert stream.group_id in reason
+        details = json.loads(reason)
+        assert details["session_id"] == session.session_id and details["group_id"] == stream.group_id
+        assert details["request_id"] == call["request_id"] and details["turn"] == 2
+        assert details["stage"] == stage and details["generated_tokens"] == len(tokens)
+        assert details["finish_reason"] == finish
+        assert details["reasoning_parser"] == "qwen3" and details["tool_call_parser"] == "qwen3_coder"
+        assert details["raw_preview"] == (text[:256] if stage == "parser" else "")
+        assert details["truncated"] == (stage == "parser")
+        assert reason in diagnostics_log.text and "</think>" not in diagnostics_log.text
+        assert "<think>" not in str(response)
+
+
+async def test_successful_retry_clears_empty_response_cause():
+    async with harness() as h:
+        stream = await h.prepare()
+        session = h.shard._groups[stream.group_id].sessions[0]
+        session.observation = SessionObservation()
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        h.shard._generation_backend.generate = AsyncMock(
+            side_effect=[
+                BackendGenerateResult([], [], "stop", {}, 0.01),
+                BackendGenerateResult([97], [-0.5], "stop", {}, 0.01),
+            ]
+        )
+        assert (await h.chat(session))["_http_status"] == 500
+        assert (await h.chat(session))["message"]["content"] == "a"
+        await exit_after_request(h, stream, session)
+        assert session.observation.failure[0] == "agent_exit_nonzero"
+
+
+@pytest.mark.parametrize("poll_progress", [True, False])
+async def test_empty_response_drops_siblings_and_allows_refill(diagnostics_log, poll_progress):
+    async with harness(n_samples_per_prompt=8) as h:
+
+        def batch(count):
+            return [[Sample(prompt="p", index=i) for i in range(8)] for _ in range(count)]
+
+        source = SimpleNamespace(get_samples=SimpleNamespace(remote=AsyncMock(side_effect=batch)))
+        prepare = PrepareDomain("train", source, h.runtime)
+        prepare.open_step(prelaunch_next_step=True)
+
+        async def next_group():
+            prepare.fill()
+            await eventually(lambda: prepare.ready_group_count)
+            prepare.collect()
+            ((stream, _, _),) = prepare.take_ready(1)
+            await h.runtime.lease_group(stream, 0)
+            return stream
+
+        await h.runtime.resume_generation(0)
+        stream = await next_group()
+        failed, *siblings = h.shard._groups[stream.group_id].sessions
+        backend = h.shard._generation_backend
+        generate = backend.generate
+        backend.generate = AsyncMock(return_value=BackendGenerateResult([], [], "stop", {}, 0.01))
+        assert (await h.chat(failed))["_http_status"] == 500
+        await exit_after_request(h, stream, failed, poll_progress=poll_progress)
+        await eventually(lambda: all(h.processes[s.session_id].exit.is_set() for s in siblings))
+        assert not h.held_permits and not h.runtime.resident_group_count
+        (drop,) = [m for m in diagnostics_log.messages if "discarded_sessions=" in m]
+        assert "group_id=train:prepare_group_0" in drop and "discarded_sessions=8" in drop
+        assert f"session_id={failed.session_id}" in drop and "reason_code=empty_assistant_response" in drop
+
+        backend.generate = generate
+        replacement = await next_group()
+        assert replacement.group_id == "train:prepare_group_1"
+        for session in tuple(h.shard._groups[replacement.group_id].sessions):
+            await h.chat(session)
+            h.processes[session.session_id].exit.set()
+        result = await asyncio.wait_for(h.runtime.collect_group(replacement), 3)
+        assert [s.reward for s in result.samples] == [1.0] * 8
+        await prepare.shutdown()
+
+
 async def test_failed_member_drops_siblings_and_compensates_inflight_permits():
     async with harness() as h:
         stream = await h.prepare()
@@ -490,8 +620,6 @@ async def test_drop_detaches_result_transfer_that_resists_cancellation(monkeypat
 
 @pytest.mark.parametrize("mode", ["train", "eval"])
 async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, mode):
-    from relax.agentic.observability import SessionObservation
-
     monkeypatch.setattr(service_module, "_FIRST_IR_TIMEOUT_S", 0.02)
     async with harness(mode=mode) as h:
         stream = await h.prepare()

@@ -30,6 +30,7 @@ from relax.agentic.pipeline import (
     RecoverableSessionFailure,
     RuntimeGroupError,
     SampleExport,
+    SessionDrop,
     SessionExport,
     SessionExportTransport,
     SessionShardProgress,
@@ -1179,6 +1180,7 @@ class _SessionResultRef:
     session_id: str
     completion: "asyncio.Future[SessionExport | None]"
     take_task: Optional["asyncio.Task[None]"] = None
+    drop_cause: SessionDrop | None = None
 
 
 @dataclass(eq=False)
@@ -1858,7 +1860,19 @@ class RuntimeDomain:
                 # Read the whole completion batch so a controlled drop cannot hide a Runtime failure.
                 outcomes = [session_export_ref.result() for session_export_ref in done]
                 if any(outcome is None for outcome in outcomes):
-                    logger.info(format_agentic_status("Dropped 1 group"))
+                    cause = next((ref.drop_cause for ref in stream.session_results if ref.drop_cause), None)
+                    session_id, code = cause or (
+                        None,
+                        "session_infra_failed" if stream.recoverable_infra_failed else "group_member_failed",
+                    )
+                    logger.info(
+                        "%s group_id=%s discarded_sessions=%d session_id=%s reason_code=%s",
+                        format_agentic_status("Dropped 1 group"),
+                        stream.group_id,
+                        len(stream.session_results),
+                        session_id,
+                        code,
+                    )
                     await self.drop_group(stream)
                     return None
 
@@ -2192,10 +2206,16 @@ async def _take_session_results(
             None,
         )
         export_error: Exception | None = None
+        dropped = False
         for result, session_result in result_pairs:
-            if isinstance(session_result, RecoverableSessionFailure):
+            if isinstance(session_result, SessionDrop):
+                result.drop_cause = session_result
+                session_result = None
+            elif isinstance(session_result, RecoverableSessionFailure):
                 stream.recoverable_infra_failed = True
                 session_result = None
+            if session_result is None:
+                dropped = True
             try:
                 _resolve_session_export(result, session_result)
             except Exception as error:
@@ -2207,9 +2227,7 @@ async def _take_session_results(
                 stream.first_request_barrier.set_exception(group_error)
             elif export_error is not None:
                 stream.first_request_barrier.set_exception(export_error)
-            elif stream.recoverable_infra_failed or any(
-                session_result is None for _result, session_result in result_pairs
-            ):
+            elif dropped:
                 stream.first_request_barrier.set_result(False)
     except Exception as error:
         for result in results:

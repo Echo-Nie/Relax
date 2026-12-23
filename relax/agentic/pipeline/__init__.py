@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Tuple
+from typing import Any, NamedTuple, Tuple
 
 import numpy as np
 
@@ -42,6 +42,11 @@ class RecoverableSessionFailure(RuntimeError):
 
 class UnconfirmedPrefillTransport(RecoverableSessionFailure):
     """A dispatched PD request failed with its backend cleanup unconfirmed."""
+
+
+class SessionDrop(NamedTuple):
+    session_id: str
+    reason_code: str
 
 
 @dataclass(frozen=True)

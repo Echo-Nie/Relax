@@ -36,6 +36,7 @@ from relax.agentic.pipeline import (
     MissingSessionResourceReceipt,
     RecoverableSessionFailure,
     RuntimeGroupError,
+    SessionDrop,
     SessionExportTransport,
     SessionGroupProgress,
     SessionShardProgress,
@@ -258,6 +259,17 @@ def _function_tool_call(call_id: Any, name: Any, arguments: Any) -> dict[str, An
     }
 
 
+class _EmptyAssistantResponse(RuntimeError):
+    reason_code = "empty_assistant_response"
+
+    def __init__(self, stage: str, finish_reason: str, text: str = "") -> None:
+        super().__init__(f"Empty assistant response after {stage}")
+        self.stage = stage
+        self.finish_reason = finish_reason
+        self.preview = text[:256]
+        self.truncated = len(text) > len(self.preview)
+
+
 def _decode_response_payload(
     *,
     args: Namespace,
@@ -265,6 +277,7 @@ def _decode_response_payload(
     generation_prompt: str | None,
     chat_template_kwargs: dict[str, Any],
     token_ids: list[int],
+    finish_reason: str,
     tools: list[dict[str, Any]],
     parent_state_hash: str,
     template_adapter: ModuleType | None = None,
@@ -272,11 +285,12 @@ def _decode_response_payload(
     diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
-        raise RuntimeError("Generation backend returned a terminal response without output tokens")
+        raise _EmptyAssistantResponse("generation", finish_reason)
     message_ids = template_adapter.response_token_ids(tokenizer, token_ids) if template_adapter else token_ids
-    text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
-    if not text:
-        raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
+    raw_text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
+    if not raw_text:
+        raise _EmptyAssistantResponse("decode", finish_reason)
+    text = raw_text
     reasoning_text: Optional[str] = None
     if args.agentic_reasoning_parser:
         from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -343,7 +357,7 @@ def _decode_response_payload(
             )
 
     if not text and reasoning_text is None and not tool_calls:
-        raise RuntimeError("Response parsers produced an empty assistant message")
+        raise _EmptyAssistantResponse("parser", finish_reason, raw_text)
 
     message: dict[str, Any] = {"role": "assistant", "content": text}
     if reasoning_text:
@@ -1532,6 +1546,7 @@ class ResidentGroup:
     drop_task: Optional[asyncio.Task[None]] = None
     stop_reason: tuple[str, str, str] | None = None
     drop_committed: bool = False
+    drop_cause: SessionDrop | None = None
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
     pending_session_specs: Dict[str, SessionSpec] = field(default_factory=dict)
     eager_session_generation: bool = False
@@ -1602,6 +1617,7 @@ class _SessionRecord:
     result_cell: _SessionResultCell
     rollout_id: int = 0
     next_ir_sequence: int = 0
+    last_empty_response: str | None = None
     last_dp_rank: RankHint | None = None
     forest: Optional[SessionForest] = None
     phase: SessionPhase = SessionPhase.ACTIVE
@@ -2338,7 +2354,7 @@ class AgenticSessionShard:
         self,
         group_id: str,
         session_ids: Tuple[str, ...],
-    ) -> Tuple[_SessionResultPayload, ...]:
+    ) -> Tuple[_SessionResultPayload | SessionDrop, ...]:
         """Move announced Session payloads out in one group RPC.
 
         The event stream carries lightweight Session tokens. Batching their
@@ -2349,7 +2365,8 @@ class AgenticSessionShard:
         group = self._groups[group_id]
         if group.drop_task is not None and group.replay:
             raise RuntimeGroupError(f"cannot take results from a group being discarded: {group_id}")
-        return tuple(group.result_cells[session_id].take() for session_id in session_ids)
+        results = (group.result_cells[session_id].take() for session_id in session_ids)
+        return tuple(group.drop_cause if result is None else result for result in results)
 
     async def release_group(self, group_id: str) -> Tuple[str, ...]:
         """Retire a terminal Group, confirming optional external credits
@@ -2448,6 +2465,7 @@ class AgenticSessionShard:
             if session is None:
                 raise _session_discarded_error(session_id)
             if session.phase is SessionPhase.ACTIVE:
+                session.last_empty_response = None
                 if trace_headers:
                     session.trace.record_chat_trace_id(trace_headers)
                 request_id = f"req_{session.session_id}_{session.next_ir_sequence}"
@@ -3083,17 +3101,41 @@ class AgenticSessionShard:
     ) -> None:
         """Release one failed IR, wake its caller, and continue sibling IRs."""
 
-        logger.error(
-            "Agentic request failed session_id=%s request_id=%s", session.session_id, ir.request_id, exc_info=error
-        )
+        if isinstance(error, _EmptyAssistantResponse):
+            reason_code = error.reason_code
+            lineage = cast(SessionForest, session.forest).lineage(ir.parent_state_hash)
+            reason = json.dumps(
+                {
+                    "session_id": session.session_id,
+                    "group_id": session.group.group_id,
+                    "request_id": ir.request_id,
+                    "turn": 1 + sum(node.kind == "resp" for node in lineage),
+                    "stage": error.stage,
+                    "finish_reason": error.finish_reason,
+                    "generated_tokens": len(ir.pending_token_delta),
+                    "tool_call_parser": self.args.agentic_tool_call_parser,
+                    "reasoning_parser": self.args.agentic_reasoning_parser,
+                    "raw_preview": error.preview,
+                    "truncated": error.truncated,
+                },
+                ensure_ascii=False,
+            )
+            session.last_empty_response = reason
+            logger.error("Agentic request failed reason_code=%s %s", reason_code, reason)
+        else:
+            reason_code = "request_failed"
+            reason = f"{type(error).__name__}: {error}"
+            logger.error(
+                "Agentic request failed session_id=%s request_id=%s", session.session_id, ir.request_id, exc_info=error
+            )
         self._observe_session(
             session,
             "request",
             "failed",
             request_id=ir.request_id,
-            reason_code="request_failed",
+            reason_code=reason_code,
             category="execution",
-            reason=f"{type(error).__name__}: {error}",
+            reason=reason,
         )
         session.live_irs.remove(ir)
         ir.runner_task = None
@@ -3739,6 +3781,7 @@ class AgenticSessionShard:
                 forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
             ),
             token_ids=ir.pending_token_delta,
+            finish_reason=finish_type,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
             diagnostics=parser_diagnostics,
@@ -3884,15 +3927,15 @@ class AgenticSessionShard:
     ) -> None:
         """Map a controlled agent failure to whole-group drop."""
 
+        code = error.reason_code if error else "agent_execution_failed"
+        reason = str(error or "agent failed")
+        if session.last_empty_response and code == "agent_exit_nonzero":
+            code, reason = _EmptyAssistantResponse.reason_code, session.last_empty_response
         await finish_before_cancellation(
             self._finish_session(
                 session,
                 RecoverableSessionFailure(f"Replacement agent failed: {error}") if session.retry_count else None,
-                failure=(
-                    getattr(error, "reason_code", "agent_execution_failed"),
-                    "execution",
-                    str(error or "agent failed"),
-                ),
+                failure=(code, "execution", reason),
             ),
             f"dropped-session-cleanup:{session.session_id}",
         )
@@ -4216,6 +4259,8 @@ class AgenticSessionShard:
         async with session.lock:
             if session.finish_task is None and session in session.group.sessions:
                 session.phase = SessionPhase.FINALIZING
+                if outcome is None and failure and session.group.drop_cause is None:
+                    session.group.drop_cause = SessionDrop(session.session_id, failure[0])
                 if session.observation is not None and session.observation.failure is None and failure is not None:
                     session.observation.failure = failure
                 session.finish_task = asyncio.create_task(
