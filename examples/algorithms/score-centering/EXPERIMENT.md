@@ -6,13 +6,41 @@
 
 | 文件                      | 用途                                                |
 | ------------------------- | --------------------------------------------------- |
-| `run-qwen3-0.6B-8xgpu.sh` | 用环境变量切换 RLOO、RLOO+TIS、SC、SC+TIS           |
+| `run-qwen3-0.6B-8xgpu.sh` | 单卡与多卡训练，支持 GRPO、RLOO 和 SC               |
 | `recipe.py`               | 生成数据集、将正确率映射为 ±1 奖励、限制总 token 数 |
 | `countdown.py`            | Countdown 题目生成、prompt 和算术判分               |
 | `__init__.py`             | Python 包入口                                       |
 | `EXPERIMENT.md`           | 复现步骤、配置差异与实验结果                        |
 
 代码基于 [Relax PR #440](https://github.com/redai-studio/Relax/pull/440) 的 `30ac5f4ca0d4b202675d8c102f81df7b67c1ea12`。SGD 兼容、BF16 HF 导出及 checkpoint 预取恢复修复来自独立的 [PR #449](https://github.com/redai-studio/Relax/pull/449)，复现时需包含这些修复。实验设计参考 [verl PR #8010](https://github.com/verl-project/verl/pull/8010)。
+
+## Single-GPU BF16 quick start
+
+Run from the repository root in a [Relax training environment](../../../docs/en/guide/installation.md) with one visible GPU. Use a dedicated Ray instance. Skip the download if you already have the BF16 checkpoint.
+
+```bash
+export MODEL_DIR="$HOME/models" DATA_DIR="$HOME/data/countdown"
+hf download Qwen/Qwen3-0.6B --local-dir "$MODEL_DIR/Qwen3-0.6B"
+python -m examples.algorithms.score-centering.recipe \
+  --model "$MODEL_DIR/Qwen3-0.6B" --output "$DATA_DIR"
+
+SCRIPT=examples/algorithms/score-centering/run-qwen3-0.6B-8xgpu.sh
+export SMOKE_TEST=1 NUM_STEPS_PER_ROLLOUT=4
+DRY_RUN=1 bash "$SCRIPT"  # Print training arguments without contacting Ray.
+
+# Skip this command if your dedicated Ray instance is already running.
+ray start --head --num-gpus=1 --dashboard-host=127.0.0.1 --dashboard-port=8265
+export RAY_ADDRESS=http://127.0.0.1:8265
+ADVANTAGE_ESTIMATOR=grpo bash "$SCRIPT"
+USE_SC=1 bash "$SCRIPT"
+unset SMOKE_TEST NUM_STEPS_PER_ROLLOUT
+```
+
+`SMOKE_TEST=1` defaults to GRPO, `NUM_GPUS=1`, `ROLLOUT_DTYPE=bf16`, `NUM_ROLLOUT=2`, `ROLLOUT_BATCH_SIZE=8` prompts and `N_SAMPLES_PER_PROMPT=8`. The actor and SGLang share the GPU. Smoke runs log locally and skip evaluation, checkpoint save/resume and ClearML. Use `NUM_GPUS=1|2|4|8` with matching Ray capacity. Each GPU hosts one rollout engine and one data-parallel training rank.
+
+`NUM_STEPS_PER_ROLLOUT` defaults to 1. Relax divides the prompts into that many disjoint mini-batches, with one optimizer update per mini-batch. The prompt count must divide evenly across updates and the resulting global batch must divide evenly across training ranks. With four updates, the commands above train on 16 responses per step for eight steps in total. For 64 prompts and eight responses each, 1, 2 and 4 updates give global batches of 512, 256 and 128. Set the step count only and let Relax derive the global batch size.
+
+GRPO uses actor-computed old log probabilities and PPO clipping. `USE_SC=1` selects Score Centering with the top 128 rollout log probabilities. `USE_TIS=1` selects its internal TIS for SC and native TIS otherwise. RLOO requires one update per rollout, including with TIS. Outside smoke mode the original eight-GPU RLOO recipe uses FP8 rollout by default. Set `ROLLOUT_DTYPE=bf16` to use the original model and BF16 KV cache without FP8 conversion. Smoke and BF16 runs default to training seed 1234. For the published FP8 recipe (seed 0), set `SEED=1234` if Megatron requires a positive seed. Data generation and rollout keep seed 0.
 
 ## 准备模型与数据
 
